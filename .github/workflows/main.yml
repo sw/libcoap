@@ -7,6 +7,7 @@ on:
       - develop
       - release-*
       - gh-workflows
+      - ccm8-workflows
   pull_request:
     branches:
       - main

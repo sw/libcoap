@@ -56,7 +56,8 @@
  * The parameter value is case-sensitive.
  *
  * The ciphers can be overridden with (example)
- *  -DCOAP_OPENSSL_CIPHERS='\"ECDHE-ECDSA-AES256-GCM-SHA384\"'
+ *  -DCOAP_OPENSSL_PKI_CIPHERS='\"ECDHE-ECDSA-AES256-GCM-SHA384\"'
+ *  -DCOAP_OPENSSL_PSK_CIPHERS='\"ECDHE-PSK-AES256-CBC-SHA384\"'
  *
  * The Algorithms can be defined by (example)
  *  -DCOAP_OPENSSL_SIGALGS='\"ed25519\"'
@@ -65,10 +66,7 @@
  *  -DCOAP_OPENSSL_GROUPS='\"X25519\"'
  *
  * The PKCSLL engine ID can be defined by (example)
- + -DCOAP_OPENSSL_PKCS11_ENGINE_ID='\"pkcs11\"'
- *
- * The PSK security level can be defined by (example)
- * -DCOAP_OPENSSL_PSK_SECURITY_LEVEL=0
+ * -DCOAP_OPENSSL_PKCS11_ENGINE_ID='\"pkcs11\"'
  *
  * ENINE_* functions are no longer supported by OpenSSL 4.0 and later.
  */
@@ -114,17 +112,30 @@
 #define TLSEXT_TYPE_server_certificate_type 20
 #endif
 
-#ifndef COAP_OPENSSL_CIPHERS
-#if OPENSSL_VERSION_NUMBER >= 0x10101000L
-#define COAP_OPENSSL_CIPHERS "TLSv1.3:TLSv1.2:!NULL"
-#else /* OPENSSL_VERSION_NUMBER < 0x10101000L */
-#define COAP_OPENSSL_CIPHERS "TLSv1.2:!NULL"
-#endif /* OPENSSL_VERSION_NUMBER < 0x10101000L */
-#endif /*COAP_OPENSSL_CIPHERS */
+#if defined(COAP_OPENSSL_CIPHERS) && !defined(COAP_OPENSSL_PKI_CIPHERS)
+#define COAP_OPENSSL_PKI_CIPHERS COAP_OPENSSL_CIPHERS
+#endif
+#ifdef COAP_OPENSSL_PSK_SECURITY_LEVEL
+#warning COAP_OPENSSL_PSK_SECURITY_LEVEL no longer supported, use @SECLEVEL= in COAP_OPENSSL_PSK_CIPHERS
+#endif
 
-#ifndef COAP_OPENSSL_PSK_CIPHERS
-#define COAP_OPENSSL_PSK_CIPHERS "PSK:!NULL"
-#endif /*COAP_OPENSSL_PSK_CIPHERS */
+#ifndef COAP_OPENSSL_PKI_CIPHERS
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+#define COAP_OPENSSL_PKI_CIPHERS "TLSv1.3:TLSv1.2:!NULL"
+#else /* OPENSSL_VERSION_NUMBER < 0x10101000L */
+#define COAP_OPENSSL_PKI_CIPHERS "TLSv1.2:!NULL"
+#endif /* OPENSSL_VERSION_NUMBER < 0x10101000L */
+#endif /* !COAP_OPENSSL_PKI_CIPHERS */
+
+#ifndef OPENSSL_CIPHER_LIST_MAX_SIZE
+#define OPENSSL_CIPHER_LIST_MAX_SIZE 4096
+#endif
+
+#ifdef COAP_OPENSSL_PSK_CIPHERS
+static const char psk_ciphers[] = COAP_OPENSSL_PSK_CIPHERS;
+#else
+static char psk_ciphers[OPENSSL_CIPHER_LIST_MAX_SIZE];
+#endif
 
 #ifndef COAP_OPENSSL_PKCS11_ENGINE_ID
 #define COAP_OPENSSL_PKCS11_ENGINE_ID "pkcs11"
@@ -144,8 +155,13 @@ typedef struct coap_tls_context_t {
   BIO_METHOD *meth;
 } coap_tls_context_t;
 
-#define IS_PSK 0x1
-#define IS_PKI 0x2
+typedef enum coap_enc_method_t {
+  COAP_ENC_PSK,
+  COAP_ENC_PKI,
+} coap_enc_method_t;
+
+#define IS_PSK (1 << COAP_ENC_PSK)
+#define IS_PKI (1 << COAP_ENC_PKI)
 
 typedef struct sni_entry {
   char *sni;
@@ -1134,9 +1150,59 @@ coap_sock_ctrl(BIO *a, int cmd, long num, void *ptr) {
 #endif /* !COAP_DISABLE_TCP */
 
 static void
-coap_set_user_prefs(SSL_CTX *ctx) {
-  SSL_CTX_set_cipher_list(ctx, COAP_OPENSSL_CIPHERS);
+set_ciphers(SSL *ssl, coap_enc_method_t method) {
+  /* if alternating between PSK and PKI, make sure we don't carry over the security level */
+  SSL_set_security_level(ssl, OPENSSL_TLS_SECURITY_LEVEL);
 
+  if (method == COAP_ENC_PSK) {
+#ifndef COAP_OPENSSL_PSK_CIPHERS
+    static int processed_ciphers = 0;
+
+    if (!processed_ciphers) {
+      SSL_set_cipher_list(ssl, "PSK:!NULL");
+      /*
+        Get all PSK cipher suites at the default security level. SSL_get1_supported_ciphers seems to
+        be the only way to get a list of ciphers depending on the security level. It is intended for
+        client SSL objects. Set a PSK client callback even for server role to be able to get the
+        list.
+      */
+      SSL_set_psk_client_callback(ssl, coap_dtls_psk_client_callback);
+      STACK_OF(SSL_CIPHER) *ciphers = SSL_get1_supported_ciphers(ssl);
+      if (!ciphers) {
+        coap_log_warn("set_ciphers: Failed to get ciphers\n");
+        return;
+      }
+
+      static const char tail[] = "PSK-AES128-CCM8:@SECLEVEL=0";
+      char *psk_ofs = psk_ciphers;
+      for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+        const char *cipher_name = SSL_CIPHER_get_name(sk_SSL_CIPHER_value(ciphers, i));
+        size_t name_len = strlen(cipher_name);
+        if (psk_ofs + name_len + 1 + sizeof(tail) > psk_ciphers + sizeof(psk_ciphers)) {
+          coap_log_warn("set_ciphers: OPENSSL_CIPHER_LIST_MAX_SIZE too small\n");
+          break;
+        }
+        strcpy(psk_ofs, cipher_name);
+        psk_ofs += name_len;
+        *psk_ofs++ = ':';
+      }
+      sk_SSL_CIPHER_free(ciphers);
+
+      /* append mandatory TLS_PSK_WITH_AES_128_CCM_8 and lower security level to enable it */
+      strcpy(psk_ofs, tail);
+      processed_ciphers = 1;
+    }
+#endif /* !COAP_OPENSSL_PSK_CIPHERS */
+
+    SSL_set_cipher_list(ssl, psk_ciphers);
+  } else {
+    SSL_set_cipher_list(ssl, COAP_OPENSSL_PKI_CIPHERS);
+  }
+}
+
+static void
+coap_set_user_prefs(SSL_CTX *ctx) {
+  (void)ctx;
 #ifdef COAP_OPENSSL_SIGALGS
   SSL_CTX_set1_sigalgs_list(ctx, COAP_OPENSSL_SIGALGS);
   SSL_CTX_set1_client_sigalgs_list(ctx, COAP_OPENSSL_SIGALGS);
@@ -1306,6 +1372,7 @@ coap_dtls_context_set_spsk(coap_context_t *c_context,
     SSL_set_app_data(o_context->dtls.ssl, NULL);
     SSL_set_options(o_context->dtls.ssl, SSL_OP_COOKIE_EXCHANGE);
     SSL_set_mtu(o_context->dtls.ssl, COAP_DEFAULT_MTU);
+    set_ciphers(o_context->dtls.ssl, COAP_ENC_PSK);
   }
   if (setup_data->ec_jpake) {
     coap_log_warn("OpenSSL has no EC-JPAKE support\n");
@@ -2659,6 +2726,7 @@ tls_secret_call_back(SSL *ssl,
   if (!psk_requested) {
     coap_log_debug("   %s: Using PKI ciphers\n",
                    coap_session_str(session));
+    set_ciphers(ssl, COAP_ENC_PKI);
 
     if (setup_data->verify_peer_cert) {
       SSL_set_verify(ssl,
@@ -2705,15 +2773,7 @@ tls_secret_call_back(SSL *ssl,
     /*
      * Force a PSK algorithm to be used, so we do PSK
      */
-    SSL_set_cipher_list(ssl, COAP_OPENSSL_PSK_CIPHERS);
-#ifdef COAP_OPENSSL_PSK_SECURITY_LEVEL
-    /*
-     * Set to 0 if, for example, PSK-AES128-CCM8 is to be supported (64 bits).
-     * Potentially opens up security vulnerabilities.
-     * Default value is 1.
-    */
-    SSL_set_security_level(ssl, COAP_OPENSSL_PSK_SECURITY_LEVEL);
-#endif /* COAP_OPENSSL_PSK_SECURITY_LEVEL */
+    set_ciphers(ssl, COAP_ENC_PSK);
     SSL_set_psk_server_callback(ssl, coap_dtls_psk_server_callback);
   }
   return 0;
@@ -2881,7 +2941,6 @@ psk_tls_server_name_call_back(SSL *ssl,
         SSL_CTX_set_min_proto_version(ctx, DTLS1_2_VERSION);
         SSL_CTX_set_app_data(ctx, &o_context->dtls);
         SSL_CTX_set_read_ahead(ctx, 1);
-        SSL_CTX_set_cipher_list(ctx, COAP_OPENSSL_CIPHERS);
         SSL_CTX_set_cookie_generate_cb(ctx, coap_dtls_generate_cookie);
         SSL_CTX_set_cookie_verify_cb(ctx, coap_dtls_verify_cookie);
         SSL_CTX_set_info_callback(ctx, coap_dtls_info_callback);
@@ -2895,7 +2954,6 @@ psk_tls_server_name_call_back(SSL *ssl,
           goto error;
         SSL_CTX_set_app_data(ctx, &o_context->tls);
         SSL_CTX_set_min_proto_version(ctx, TLS1_VERSION);
-        SSL_CTX_set_cipher_list(ctx, COAP_OPENSSL_CIPHERS);
         SSL_CTX_set_info_callback(ctx, coap_dtls_info_callback);
         SSL_CTX_set_alpn_select_cb(ctx, server_alpn_callback, NULL);
       }
@@ -3066,6 +3124,7 @@ tls_client_hello_call_back(SSL *ssl,
     }
     coap_log_debug("   %s: PSK request\n",
                    coap_session_str(session));
+    set_ciphers(ssl, COAP_ENC_PSK);
     SSL_set_psk_server_callback(ssl, coap_dtls_psk_server_callback);
     if (setup_data->additional_tls_setup_call_back) {
       /* Additional application setup wanted */
@@ -3169,6 +3228,7 @@ is_x509:
 
   coap_log_debug("   %s: Using PKI ciphers\n",
                  coap_session_str(session));
+  set_ciphers(ssl, COAP_ENC_PKI);
 
   if (setup_data->verify_peer_cert) {
     SSL_set_verify(ssl,
@@ -3527,15 +3587,7 @@ setup_client_ssl_session(coap_session_t *session, SSL *ssl
 #if COAP_SERVER_SUPPORT
     SSL_set_psk_server_callback(ssl, coap_dtls_psk_server_callback);
 #endif /* COAP_SERVER_SUPPORT */
-    SSL_set_cipher_list(ssl, COAP_OPENSSL_PSK_CIPHERS);
-#ifdef COAP_OPENSSL_PSK_SECURITY_LEVEL
-    /*
-     * Set to 0 if, for example, PSK-AES128-CCM8 is to be supported (64 bits).
-     * Potentially opens up security vulnerabilities.
-     * Default value is 1.
-    */
-    SSL_set_security_level(ssl, COAP_OPENSSL_PSK_SECURITY_LEVEL);
-#endif /* COAP_OPENSSL_PSK_SECURITY_LEVEL */
+    set_ciphers(ssl, COAP_ENC_PSK);
     if (setup_data->validate_ih_call_back) {
       if (session->proto == COAP_PROTO_DTLS) {
         SSL_set_max_proto_version(ssl, DTLS1_2_VERSION);
@@ -3570,6 +3622,7 @@ setup_client_ssl_session(coap_session_t *session, SSL *ssl
       setup_data->is_rpk_not_cert         = 0;
       setup_data->use_cid                 = 0;
     }
+    set_ciphers(ssl, COAP_ENC_PKI);
     if (!setup_pki_ssl(ssl, setup_data, COAP_DTLS_ROLE_CLIENT))
       return 0;
     /* libcoap is managing (D)TLS connection based on setup_data options */
@@ -5810,24 +5863,14 @@ coap_crypto_gen_pkey(cose_curve_t curve,
 }
 
 int
-coap_crypto_derive_shared_secret(cose_curve_t curve,
+coap_crypto_derive_shared_secret(cose_alg_t alg_pairwise,
                                  coap_bin_const_t *raw_local_private,
                                  coap_bin_const_t *raw_peer_public,
                                  coap_bin_const_t **shared_secret) {
-  (void)curve;
+  (void)alg_pairwise;
   (void)raw_local_private;
   (void)raw_peer_public;
   (void)shared_secret;
-  return 0;
-}
-
-int
-coap_crypto_hash(cose_alg_t alg,
-                 const coap_bin_const_t *data,
-                 coap_bin_const_t **hash) {
-  (void)alg;
-  (void)data;
-  (void)hash;
   return 0;
 }
 

@@ -5,6 +5,8 @@
 #
 # The current scope covers common TLS backend:
 # - PSK handshake success
+# - PSK handshake with client supporting only TLS_PSK_WITH_AES_128_CCM_8
+# - PSK handshake with server supporting only TLS_PSK_WITH_AES_128_CCM_8
 # - IPv6 PSK handshake success
 # - PSK client identity-hint callback
 # - PSK server identity callback
@@ -137,7 +139,8 @@ while getopts "c:s:h:n:p:L:k:u:H:IB:DPFK" OPTION; do
   esac
 done
 
-PSK_KEY_HEX=0x`echo -n "$PSK_KEY" | od -t x1 -v | sed "s/^[0-9]*$//g ; s/^[0-9]* //g ; s/ //g" | tr -d "\n" | tr '[a-z]' '[A-Z]'`
+PSK_KEY_HEX_BARE=`echo -n "$PSK_KEY" | od -t x1 -v | sed "s/^[0-9]*$//g ; s/^[0-9]* //g ; s/ //g" | tr -d "\n" | tr '[a-z]' '[A-Z]'`
+PSK_KEY_HEX=0x$PSK_KEY_HEX_BARE
 
 if [ ! -x "$CLIENT" ]; then
   echo "Client executable not found or not executable: $CLIENT"
@@ -303,7 +306,7 @@ start_server () {
        grep -Eq "created (DTLS|TLS)[[:space:]]+endpoint" "$server_log"; then
       return 0
     fi
-    sleep 1
+    sleep 0.2
   done
 
   return 1
@@ -822,7 +825,7 @@ start_pki_server () {
        grep -Eq "created (DTLS|TLS)[[:space:]]+endpoint" "$server_log"; then
       return 0
     fi
-    sleep 1
+    sleep 0.2
   done
 
   return 1
@@ -914,6 +917,58 @@ run_psk_success () {
      assert_contains "$LOGDIR/$case_name.client" "2\\.05" &&
      assert_contains "$LOGDIR/$case_name.client" "DTLS: netif: recv[[:space:]]+[0-9]+ bytes" &&
      assert_contains "$LOGDIR/$case_name.server" "call handler for pseudo resource '.well-known/core'"; then
+    pass_case
+  else
+    fail_case "$case_name" "DTLS PSK GET did not complete"
+  fi
+}
+
+run_psk_ccm8_server () {
+  case_name=psk_ccm8_server
+  echo -n "PSK handshake with client supporting only TLS_PSK_WITH_AES_128_CCM_8 - "
+
+  if ! start_server "$case_name" ""; then
+    fail_case "$case_name" "server did not start"
+    return
+  fi
+
+  openssl s_client -connect $TARGET_IP:$SECURE_PORT -cipher PSK-AES128-CCM8:@SECLEVEL=0 -dtls1_2 \
+    -psk_identity $PSK_IDENTITY -psk $PSK_KEY_HEX_BARE < /dev/null &> $LOGDIR/$case_name.client
+  ret=$?
+
+  if [ $ret -ne 0 ] &&
+     assert_contains "$LOGDIR/$case_name.server" "openHiTLS sent fatal alert: handshake_failure"; then
+    skip_case "openHiTLS does not support TLS_PSK_WITH_AES_128_CCM_8"
+  elif [ $ret -eq 0 ] &&
+     assert_contains "$LOGDIR/$case_name.server" "COAP_EVENT_DTLS_CONNECTED"; then
+    pass_case
+  else
+    fail_case "$case_name" "failed to connect using TLS_PSK_WITH_AES_128_CCM_8"
+  fi
+}
+
+run_psk_ccm8_client () {
+  case_name=psk_ccm8_client
+  echo -n "PSK handshake with server supporting only TLS_PSK_WITH_AES_128_CCM_8 - "
+
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" >/dev/null 2>&1
+    wait "$SERVER_PID" >/dev/null 2>&1
+  fi
+
+  # s_server seems to be buggy: -ign_eof doesn't do what you expect but -quiet does
+  openssl s_server -quiet -listen -port $SECURE_PORT -cipher PSK-AES128-CCM8:@SECLEVEL=0 -dtls1_2 \
+    -nocert -psk_identity $PSK_IDENTITY -psk_hint $PSK_HINT -psk $PSK_KEY_HEX_BARE &> $LOGDIR/$case_name.server &
+  SERVER_PID=$!
+
+  run_client "$case_name" "$PSK_KEY" "" "$CLIENT_TIMEOUT"
+
+  if assert_contains "$LOGDIR/$case_name.client" "openHiTLS received fatal alert: handshake_failure"; then
+    skip_case "openHiTLS does not support cipher"
+  elif assert_contains "$LOGDIR/$case_name.client" "Alert '40': handshake_failure" &&
+     $CLIENT 2>&1 | grep -q wolfSSL; then
+    skip_case "wolfSSL requires setting WOLFSSL_STATIC_PSK"
+  elif assert_contains "$LOGDIR/$case_name.client" "COAP_EVENT_DTLS_CONNECTED"; then
     pass_case
   else
     fail_case "$case_name" "DTLS PSK GET did not complete"
@@ -1900,6 +1955,8 @@ run_wrong_pki_ca () {
 }
 
 run_psk_success
+run_psk_ccm8_server
+run_psk_ccm8_client
 run_psk_ipv6_success
 run_psk_identity_hint_callback
 run_psk_identity_callback
